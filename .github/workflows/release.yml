@@ -17,8 +17,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
-      - name: Run unit tests
-        run: CGO_ENABLED=1 go test -v -race ./...
+      - name: Run vet and unit tests
+        run: |
+          CGO_ENABLED=1 go vet ./...
+          CGO_ENABLED=1 go test -v -race ./...
 
   build:
     needs: test
@@ -42,6 +44,10 @@ jobs:
             goarch: amd64
             ext: dll
             runner: windows-latest
+          - goos: windows
+            goarch: arm64
+            ext: dll
+            runner: ubuntu-latest
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -57,7 +63,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           VERSION="${TAG#v}"
           if [ -z "$VERSION" ] || [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            VERSION="0.1.0-dev"
+            VERSION="0.2.0-dev"
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
@@ -72,6 +78,7 @@ jobs:
           mkdir -p dist/out
           go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o "dist/out/cpa-quota-hub.${{ matrix.ext }}" .
           rm -f dist/out/cpa-quota-hub.h
+          file "dist/out/cpa-quota-hub.${{ matrix.ext }}"
           (cd dist/out && zip -q "../cpa-quota-hub_${{ steps.meta.outputs.version }}_${{ matrix.goos }}_${{ matrix.goarch }}.zip" "cpa-quota-hub.${{ matrix.ext }}")
 
       - name: Build shared libraries (macOS arm64 + amd64)
@@ -82,15 +89,17 @@ jobs:
           CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 \
             go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o "dist/arm64/cpa-quota-hub.dylib" .
           rm -f dist/arm64/cpa-quota-hub.h
+          file dist/arm64/cpa-quota-hub.dylib
           (cd dist/arm64 && zip -q "../cpa-quota-hub_${{ steps.meta.outputs.version }}_darwin_arm64.zip" "cpa-quota-hub.dylib")
 
           CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 CGO_CFLAGS="-arch x86_64" CGO_LDFLAGS="-arch x86_64" \
             go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o "dist/amd64/cpa-quota-hub.dylib" .
           rm -f dist/amd64/cpa-quota-hub.h
+          file dist/amd64/cpa-quota-hub.dylib
           (cd dist/amd64 && zip -q "../cpa-quota-hub_${{ steps.meta.outputs.version }}_darwin_amd64.zip" "cpa-quota-hub.dylib")
 
-      - name: Build shared library (Windows)
-        if: matrix.goos == 'windows'
+      - name: Build shared library (Windows amd64)
+        if: matrix.goos == 'windows' && matrix.goarch == 'amd64'
         shell: pwsh
         env:
           CGO_ENABLED: "1"
@@ -101,6 +110,28 @@ jobs:
           go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o dist/out/cpa-quota-hub.dll .
           Remove-Item -Force -ErrorAction SilentlyContinue dist/out/cpa-quota-hub.h
           Compress-Archive -Path dist/out/cpa-quota-hub.dll -DestinationPath "dist/cpa-quota-hub_${{ steps.meta.outputs.version }}_windows_amd64.zip" -Force
+
+      - name: Build shared library (Windows arm64 via llvm-mingw)
+        if: matrix.goos == 'windows' && matrix.goarch == 'arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLVM_MINGW_TAG="20261215"
+          LLVM_MINGW_DIR="llvm-mingw-${LLVM_MINGW_TAG}-ucrt-ubuntu-22.04-x86_64"
+          LLVM_MINGW_TAR="${LLVM_MINGW_DIR}.tar.xz"
+          curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/${LLVM_MINGW_TAR}" -o "/tmp/${LLVM_MINGW_TAR}"
+          tar -xf "/tmp/${LLVM_MINGW_TAR}" -C /tmp
+          export PATH="/tmp/${LLVM_MINGW_DIR}/bin:${PATH}"
+
+          mkdir -p dist/out
+          CGO_ENABLED=1 GOOS=windows GOARCH=arm64 \
+            CC="aarch64-w64-mingw32-clang" \
+            CXX="aarch64-w64-mingw32-clang++" \
+            go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o dist/out/cpa-quota-hub.dll .
+          rm -f dist/out/cpa-quota-hub.h
+          file dist/out/cpa-quota-hub.dll
+          file dist/out/cpa-quota-hub.dll | grep -qiE "Aarch64|ARM64"
+          (cd dist/out && zip -q "../cpa-quota-hub_${{ steps.meta.outputs.version }}_windows_arm64.zip" "cpa-quota-hub.dll")
 
       - uses: actions/upload-artifact@v4
         with:
@@ -117,10 +148,19 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Generate checksums.txt
+      - name: Verify all 6 platform archives & generate checksums.txt
         working-directory: artifacts
         run: |
-          sha256sum *.zip > checksums.txt
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          for target in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64 windows_arm64; do
+            ARCHIVE="cpa-quota-hub_${VERSION}_${target}.zip"
+            test -f "${ARCHIVE}" || { echo "Missing ${ARCHIVE}"; exit 1; }
+            echo "==> ${ARCHIVE}"
+            unzip -l "${ARCHIVE}"
+          done
+          sha256sum cpa-quota-hub_${VERSION}_*.zip > checksums.txt
+          test "$(wc -l < checksums.txt)" -eq 6
           cat checksums.txt
 
       - name: Create GitHub Release

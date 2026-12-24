@@ -10,7 +10,7 @@ import (
 const (
 	pluginID          = "cpa-quota-hub"
 	pluginDisplayName = "CPA Quota Hub"
-	pluginVersion     = "0.1.0"
+	pluginVersion     = "0.2.0"
 	apiSchemaVersion  = "1.0"
 
 	abiVersion    uint32 = 1
@@ -34,11 +34,8 @@ const (
 	mgmtStatusRoute  = "/plugins/cpa-quota-hub/v1/status"
 	mgmtRefreshRoute = "/plugins/cpa-quota-hub/v1/refresh"
 
-	// Plugin Resource routes (/v0/resource/plugins/cpa-quota-hub/...)
-	resQuotasPath  = "/api/v1/quotas"
-	resSummaryPath = "/api/v1/summary"
-	resStatusPath  = "/api/v1/status"
-	resPanelPath   = "/panel"
+	// Static-only UI resource route (/v0/resource/plugins/cpa-quota-hub/panel)
+	resPanelPath = "/panel"
 
 	fullMgmtPrefix     = "/v0/management"
 	fullResourcePrefix = "/v0/resource/plugins/" + pluginID
@@ -245,9 +242,11 @@ type instanceInfo struct {
 }
 
 type cacheMetadata struct {
-	Hit        bool      `json:"hit"`
-	TTLSeconds int64     `json:"ttl_seconds"`
-	ExpiresAt  time.Time `json:"expires_at"`
+	Hit              bool      `json:"hit"`
+	TTLSeconds       int64     `json:"ttl_seconds"`
+	AgeSeconds       int64     `json:"age_seconds"`
+	RemainingSeconds int64     `json:"remaining_seconds"`
+	ExpiresAt        time.Time `json:"expires_at"`
 }
 
 type snapshotSummary struct {
@@ -332,10 +331,10 @@ type quotaMetric struct {
 }
 
 type creditsInfo struct {
-	HasCredits        bool   `json:"has_credits"`
-	Unlimited         bool   `json:"unlimited"`
-	Balance           string `json:"balance,omitempty"`
-	OverageLimitHit   bool   `json:"overage_limit_reached,omitempty"`
+	HasCredits      bool   `json:"has_credits"`
+	Unlimited       bool   `json:"unlimited"`
+	Balance         string `json:"balance,omitempty"`
+	OverageLimitHit bool   `json:"overage_limit_reached,omitempty"`
 }
 
 type quotaErrorOut struct {
@@ -345,24 +344,25 @@ type quotaErrorOut struct {
 }
 
 type statusResponse struct {
-	SchemaVersion      string         `json:"schema_version"`
-	Plugin             pluginInfo     `json:"plugin"`
-	Instance           instanceInfo   `json:"instance"`
-	AuthMode           string         `json:"auth_mode"`
-	ReadOnlyAPIEnabled bool           `json:"read_only_api_enabled"`
-	ReadOnlyTokenCount int            `json:"read_only_token_count"`
-	AllowReadOnlyForce bool           `json:"allow_readonly_refresh"`
-	Cache              statusCache    `json:"cache"`
-	Config             statusConfig   `json:"config"`
-	BuiltInChannels    []string       `json:"builtin_channels"`
-	Endpoints          map[string]any `json:"endpoints"`
+	SchemaVersion       string         `json:"schema_version"`
+	Plugin              pluginInfo     `json:"plugin"`
+	Instance            instanceInfo   `json:"instance"`
+	AuthMode            string         `json:"auth_mode"`
+	SecondaryTokenGuard bool           `json:"secondary_token_guard_enabled"`
+	SecondaryTokenCount int            `json:"secondary_token_count"`
+	Cache               statusCache    `json:"cache"`
+	Config              statusConfig   `json:"config"`
+	BuiltInChannels     []string       `json:"builtin_channels"`
+	Endpoints           map[string]any `json:"endpoints"`
 }
 
 type statusCache struct {
-	HasSnapshot bool       `json:"has_snapshot"`
-	FetchedAt   *time.Time `json:"fetched_at,omitempty"`
-	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
-	TTLSeconds  int64      `json:"ttl_seconds"`
+	HasSnapshot      bool       `json:"has_snapshot"`
+	FetchedAt        *time.Time `json:"fetched_at,omitempty"`
+	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
+	AgeSeconds       int64      `json:"age_seconds,omitempty"`
+	RemainingSeconds int64      `json:"remaining_seconds,omitempty"`
+	TTLSeconds       int64      `json:"ttl_seconds"`
 }
 
 type statusConfig struct {

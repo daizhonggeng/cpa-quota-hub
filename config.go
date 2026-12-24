@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,22 +16,21 @@ import (
 )
 
 const (
-	defaultCacheTTL         = 5 * time.Minute
-	defaultRequestTimeout   = 20 * time.Second
-	defaultRefreshCooldown  = 30 * time.Second
-	defaultMaxConcurrency   = 6
-	defaultOpenCodeBaseURL  = "https://opencode.ai/zen/go/v1"
-	defaultManagementURL    = "http://127.0.0.1:8317"
-	minRequestTimeout       = 3 * time.Second
-	maxRequestTimeout       = 120 * time.Second
-	maxAllowedConcurrency   = 32
+	defaultCacheTTL        = 5 * time.Minute
+	defaultRequestTimeout  = 20 * time.Second
+	defaultRefreshCooldown = 30 * time.Second
+	defaultMaxConcurrency  = 6
+	defaultOpenCodeBaseURL = "https://opencode.ai/zen/go/v1"
+	defaultManagementURL   = "http://127.0.0.1:8317"
+	minRequestTimeout      = 3 * time.Second
+	maxRequestTimeout      = 120 * time.Second
+	maxAllowedConcurrency  = 32
 )
 
 type pluginConfig struct {
 	InstanceID            string
 	InstanceLabel         string
-	ReadOnlyTokens        []tokenDigest
-	AllowReadOnlyRefresh  bool
+	SecondaryTokens       []tokenDigest
 	CacheTTL              time.Duration
 	RequestTimeout        time.Duration
 	RefreshCooldown       time.Duration
@@ -49,36 +49,36 @@ type tokenDigest struct {
 }
 
 type rawPluginConfig struct {
-	InstanceID            string   `yaml:"instance-id"`
-	InstanceIDSnake       string   `yaml:"instance_id"`
-	InstanceLabel         string   `yaml:"instance-label"`
-	InstanceLabelSnake    string   `yaml:"instance_label"`
-	ReadOnlyTokens        []string `yaml:"read-only-tokens"`
-	ReadOnlyTokensSnake   []string `yaml:"read_only_tokens"`
-	AllowReadOnlyRefresh  *bool    `yaml:"allow-readonly-refresh"`
-	AllowReadOnlyRefSnake *bool    `yaml:"allow_readonly_refresh"`
-	CacheTTL              string   `yaml:"cache-ttl"`
-	CacheTTLSnake         string   `yaml:"cache_ttl"`
-	RequestTimeout        string   `yaml:"request-timeout"`
-	RequestTimeoutSnake   string   `yaml:"request_timeout"`
-	RefreshCooldown       string   `yaml:"refresh-cooldown"`
-	RefreshCooldownSnake  string   `yaml:"refresh_cooldown"`
-	MaxConcurrency        *int     `yaml:"max-concurrency"`
-	MaxConcurrencySnake   *int     `yaml:"max_concurrency"`
-	IncludeDisabled       *bool    `yaml:"include-disabled"`
-	IncludeDisabledSnake  *bool    `yaml:"include_disabled"`
-	IncludeModels         *bool    `yaml:"include-models"`
-	IncludeModelsSnake    *bool    `yaml:"include_models"`
-	ExposeIdentity        *bool    `yaml:"expose-identity"`
-	ExposeIdentitySnake   *bool    `yaml:"expose_identity"`
-	OpenCodeGoBaseURL     string   `yaml:"opencode-go-base-url"`
-	OpenCodeGoBaseSnake   string   `yaml:"opencode_go_base_url"`
-	ManagementBaseURL     string   `yaml:"management-base-url"`
-	ManagementBaseSnake   string   `yaml:"management_base_url"`
-	InternalMgmtKey       string   `yaml:"internal-management-key"`
-	InternalMgmtKeySnake  string   `yaml:"internal_management_key"`
-	EnableDynamicBridge   *bool    `yaml:"enable-dynamic-bridge"`
-	EnableDynamicSnake    *bool    `yaml:"enable_dynamic_bridge"`
+	InstanceID           string   `yaml:"instance-id"`
+	InstanceIDSnake      string   `yaml:"instance_id"`
+	InstanceLabel        string   `yaml:"instance-label"`
+	InstanceLabelSnake   string   `yaml:"instance_label"`
+	APITokens            []string `yaml:"api-tokens"`
+	APITokensSnake       []string `yaml:"api_tokens"`
+	CacheTTL             string   `yaml:"cache-ttl"`
+	CacheTTLSnake        string   `yaml:"cache_ttl"`
+	CacheTTLSeconds      *int64   `yaml:"cache-ttl-seconds"`
+	CacheTTLSecondsSnake *int64   `yaml:"cache_ttl_seconds"`
+	RequestTimeout       string   `yaml:"request-timeout"`
+	RequestTimeoutSnake  string   `yaml:"request_timeout"`
+	RefreshCooldown      string   `yaml:"refresh-cooldown"`
+	RefreshCooldownSnake string   `yaml:"refresh_cooldown"`
+	MaxConcurrency       *int     `yaml:"max-concurrency"`
+	MaxConcurrencySnake  *int     `yaml:"max_concurrency"`
+	IncludeDisabled      *bool    `yaml:"include-disabled"`
+	IncludeDisabledSnake *bool    `yaml:"include_disabled"`
+	IncludeModels        *bool    `yaml:"include-models"`
+	IncludeModelsSnake   *bool    `yaml:"include_models"`
+	ExposeIdentity       *bool    `yaml:"expose-identity"`
+	ExposeIdentitySnake  *bool    `yaml:"expose_identity"`
+	OpenCodeGoBaseURL    string   `yaml:"opencode-go-base-url"`
+	OpenCodeGoBaseSnake  string   `yaml:"opencode_go_base_url"`
+	ManagementBaseURL    string   `yaml:"management-base-url"`
+	ManagementBaseSnake  string   `yaml:"management_base_url"`
+	InternalMgmtKey      string   `yaml:"internal-management-key"`
+	InternalMgmtKeySnake string   `yaml:"internal_management_key"`
+	EnableDynamicBridge  *bool    `yaml:"enable-dynamic-bridge"`
+	EnableDynamicSnake   *bool    `yaml:"enable_dynamic_bridge"`
 }
 
 func defaultPluginConfig() pluginConfig {
@@ -106,7 +106,6 @@ func decodeLifecycleConfig(raw []byte) (pluginConfig, error) {
 	}
 	var req lifecycleRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
-		// Fallback in case a caller passed plain non-base64 YAML string.
 		var rawStringReq struct {
 			ConfigYAML string `json:"config_yaml"`
 		}
@@ -138,17 +137,14 @@ func parsePluginConfigYAML(configYAML string) (pluginConfig, error) {
 		cfg.InstanceLabel = cfg.InstanceID
 	}
 
-	rawTokens := append([]string{}, raw.ReadOnlyTokens...)
-	rawTokens = append(rawTokens, raw.ReadOnlyTokensSnake...)
-	tokens, err := parseReadOnlyTokens(rawTokens)
+	rawTokens := append([]string{}, raw.APITokens...)
+	rawTokens = append(rawTokens, raw.APITokensSnake...)
+	tokens, err := parseTokenDigests(rawTokens)
 	if err != nil {
 		return cfg, err
 	}
-	cfg.ReadOnlyTokens = tokens
+	cfg.SecondaryTokens = tokens
 
-	if b := firstBool(raw.AllowReadOnlyRefresh, raw.AllowReadOnlyRefSnake); b != nil {
-		cfg.AllowReadOnlyRefresh = *b
-	}
 	if b := firstBool(raw.IncludeDisabled, raw.IncludeDisabledSnake); b != nil {
 		cfg.IncludeDisabled = *b
 	}
@@ -162,22 +158,28 @@ func parsePluginConfigYAML(configYAML string) (pluginConfig, error) {
 		cfg.EnableDynamicBridge = *b
 	}
 
+	if sec := firstInt64(raw.CacheTTLSeconds, raw.CacheTTLSecondsSnake); sec != nil {
+		if *sec < 0 {
+			return cfg, fmt.Errorf("invalid cache-ttl-seconds %d", *sec)
+		}
+		cfg.CacheTTL = time.Duration(*sec) * time.Second
+	}
 	if s := firstNonEmpty(raw.CacheTTL, raw.CacheTTLSnake); s != "" {
-		d, err := time.ParseDuration(s)
+		d, err := parseFlexibleDuration(s)
 		if err != nil || d < 0 {
 			return cfg, fmt.Errorf("invalid cache-ttl %q", s)
 		}
 		cfg.CacheTTL = d
 	}
 	if s := firstNonEmpty(raw.RequestTimeout, raw.RequestTimeoutSnake); s != "" {
-		d, err := time.ParseDuration(s)
+		d, err := parseFlexibleDuration(s)
 		if err != nil || d < minRequestTimeout || d > maxRequestTimeout {
 			return cfg, fmt.Errorf("invalid request-timeout %q (must be between %s and %s)", s, minRequestTimeout, maxRequestTimeout)
 		}
 		cfg.RequestTimeout = d
 	}
 	if s := firstNonEmpty(raw.RefreshCooldown, raw.RefreshCooldownSnake); s != "" {
-		d, err := time.ParseDuration(s)
+		d, err := parseFlexibleDuration(s)
 		if err != nil || d < 0 {
 			return cfg, fmt.Errorf("invalid refresh-cooldown %q", s)
 		}
@@ -211,7 +213,19 @@ func parsePluginConfigYAML(configYAML string) (pluginConfig, error) {
 	return cfg, nil
 }
 
-func parseReadOnlyTokens(rawTokens []string) ([]tokenDigest, error) {
+// parseFlexibleDuration accepts Go duration strings ("5m", "300s", "1h") as well as plain integer seconds ("300").
+func parseFlexibleDuration(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("empty duration")
+	}
+	if secs, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return time.Duration(secs) * time.Second, nil
+	}
+	return time.ParseDuration(s)
+}
+
+func parseTokenDigests(rawTokens []string) ([]tokenDigest, error) {
 	if len(rawTokens) == 0 {
 		return nil, nil
 	}
@@ -227,12 +241,12 @@ func parseReadOnlyTokens(rawTokens []string) ([]tokenDigest, error) {
 			hexPart := strings.TrimSpace(val[len("sha256:"):])
 			decoded, err := hex.DecodeString(hexPart)
 			if err != nil || len(decoded) != sha256.Size {
-				return nil, fmt.Errorf("invalid sha256 read-only token digest")
+				return nil, fmt.Errorf("invalid sha256 api token digest")
 			}
 			copy(digest[:], decoded)
 		} else {
 			if len(val) < 12 {
-				return nil, fmt.Errorf("read-only token must be at least 12 characters (or sha256:<hex>)")
+				return nil, fmt.Errorf("api token must be at least 12 characters (or sha256:<hex>)")
 			}
 			digest = sha256.Sum256([]byte(val))
 		}
@@ -245,15 +259,15 @@ func parseReadOnlyTokens(rawTokens []string) ([]tokenDigest, error) {
 	return out, nil
 }
 
-func (c pluginConfig) verifyReadOnlyToken(candidate string) bool {
+func (c pluginConfig) verifySecondaryToken(candidate string) bool {
 	candidate = strings.TrimSpace(candidate)
-	if candidate == "" || len(c.ReadOnlyTokens) == 0 {
+	if candidate == "" || len(c.SecondaryTokens) == 0 {
 		return false
 	}
 	candidateSum := sha256.Sum256([]byte(candidate))
 	matched := 0
-	for i := range c.ReadOnlyTokens {
-		if subtle.ConstantTimeCompare(candidateSum[:], c.ReadOnlyTokens[i].sum[:]) == 1 {
+	for i := range c.SecondaryTokens {
+		if subtle.ConstantTimeCompare(candidateSum[:], c.SecondaryTokens[i].sum[:]) == 1 {
 			matched = 1
 		}
 	}
@@ -291,6 +305,15 @@ func firstBool(values ...*bool) *bool {
 }
 
 func firstInt(values ...*int) *int {
+	for _, v := range values {
+		if v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+func firstInt64(values ...*int64) *int64 {
 	for _, v := range values {
 		if v != nil {
 			return v

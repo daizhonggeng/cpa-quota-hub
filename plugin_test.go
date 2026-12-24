@@ -20,15 +20,22 @@ type fakeHostClient struct {
 	authJSON  map[string]json.RawMessage
 	httpFn    func(req hostHTTPRequest) (hostHTTPResponse, error)
 	httpCalls atomic.Int32
+	listCalls atomic.Int32
+	getCalls  map[string]int
 }
 
 func (f *fakeHostClient) listAuth(_ context.Context) ([]hostAuthFileEntry, error) {
+	f.listCalls.Add(1)
 	return append([]hostAuthFileEntry(nil), f.entries...), nil
 }
 
 func (f *fakeHostClient) getAuth(_ context.Context, authIndex string) (json.RawMessage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.getCalls == nil {
+		f.getCalls = make(map[string]int)
+	}
+	f.getCalls[authIndex]++
 	if raw, ok := f.authJSON[authIndex]; ok {
 		return raw, nil
 	}
@@ -72,18 +79,18 @@ func (b *fakeDynamicBridge) fetchPluginQuota(_ context.Context, _, _, authIndex 
 	return cpaQuotaFetchResponse{}, upstreamError{Status: http.StatusNotFound, Message: "Not Found"}
 }
 
-func TestConfigReadOnlyTokensPlaintextAndSHA256(t *testing.T) {
-	plain := "super-secret-readonly-token-123"
-	hashedSource := "another-readonly-token-456"
+func TestConfigSecondaryTokensAndFlexibleCacheTTL(t *testing.T) {
+	plain := "super-secret-secondary-token-123"
+	hashedSource := "another-secondary-token-456"
 	sum := sha256.Sum256([]byte(hashedSource))
 
 	cfgYAML := `
 instance-id: oracle-arm-osaka
 instance-label: Oracle Osaka ARM
-cache-ttl: 2m
+cache-ttl: 180
 refresh-cooldown: 10s
 max-concurrency: 4
-read-only-tokens:
+api-tokens:
   - "` + plain + `"
   - "sha256:` + hex.EncodeToString(sum[:]) + `"
 `
@@ -94,14 +101,30 @@ read-only-tokens:
 	if cfg.InstanceID != "oracle-arm-osaka" || cfg.InstanceLabel != "Oracle Osaka ARM" {
 		t.Fatalf("unexpected instance info: %+v", cfg)
 	}
-	if !cfg.verifyReadOnlyToken(plain) {
+	if cfg.CacheTTL != 180*time.Second {
+		t.Fatalf("expected cache-ttl 180s from plain integer YAML, got %s", cfg.CacheTTL)
+	}
+	if !cfg.verifySecondaryToken(plain) {
 		t.Fatal("expected plaintext token to verify")
 	}
-	if !cfg.verifyReadOnlyToken(hashedSource) {
+	if !cfg.verifySecondaryToken(hashedSource) {
 		t.Fatal("expected sha256 token to verify")
 	}
-	if cfg.verifyReadOnlyToken("wrong-token-value") {
+	if cfg.verifySecondaryToken("wrong-token-value") {
 		t.Fatal("expected wrong token to be rejected")
+	}
+
+	// Verify cache-ttl-seconds and Go duration string forms.
+	cfgSec, err := parsePluginConfigYAML("cache-ttl-seconds: 600\n")
+	if err != nil || cfgSec.CacheTTL != 600*time.Second {
+		t.Fatalf("expected cache-ttl-seconds 600s, got %s (err=%v)", cfgSec.CacheTTL, err)
+	}
+	cfgZero, err := parsePluginConfigYAML("cache-ttl: 0s\n")
+	if err != nil || cfgZero.CacheTTL != 0 {
+		t.Fatalf("expected cache-ttl 0s to disable caching, got %s (err=%v)", cfgZero.CacheTTL, err)
+	}
+	if _, err := parsePluginConfigYAML("api-tokens:\n  - short\n"); err == nil {
+		t.Fatal("expected short api-token (<12 chars) to be rejected")
 	}
 
 	// Verify C-ABI lifecycle envelope decoding where config_yaml is Go []byte (base64 JSON string).
@@ -113,94 +136,125 @@ read-only-tokens:
 	if err != nil {
 		t.Fatalf("decodeLifecycleConfig failed: %v", err)
 	}
-	if cfg2.InstanceID != "oracle-arm-osaka" || !cfg2.verifyReadOnlyToken(plain) {
+	if cfg2.InstanceID != "oracle-arm-osaka" || !cfg2.verifySecondaryToken(plain) {
 		t.Fatalf("unexpected decoded lifecycle config: %+v", cfg2)
 	}
 }
 
-func TestReadOnlyAPIFailClosedAndAuthHeaders(t *testing.T) {
+func TestResourceRouteBoundaryAndSecondaryGuard(t *testing.T) {
+	// Registration must expose ONLY the passive static /panel resource route,
+	// while all dynamic endpoints live strictly under /v0/management/...
+	reg := managementRegistration()
+	if len(reg.Resources) != 1 || reg.Resources[0].Path != resPanelPath {
+		t.Fatalf("expected exactly one static resource route (%s), got %+v", resPanelPath, reg.Resources)
+	}
+	if len(reg.Routes) != 4 {
+		t.Fatalf("expected 4 authenticated management routes, got %d", len(reg.Routes))
+	}
+
 	host := &fakeHostClient{}
 	rt := newPluginRuntime(host, nil)
 
-	// Default config has no read-only tokens -> MUST fail closed with 403.
-	resp := rt.handleManagement(managementRequest{
+	// Static panel returns 200 HTML without invoking any host auth/HTTP callbacks.
+	panelResp := rt.handleManagement(managementRequest{
 		Method: http.MethodGet,
-		Path:   fullResourcePrefix + resQuotasPath,
+		Path:   fullResourcePrefix + resPanelPath,
 	})
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 when read-only tokens unconfigured, got %d", resp.StatusCode)
+	if panelResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for static panel, got %d", panelResp.StatusCode)
+	}
+	if !strings.Contains(panelResp.Headers.Get("Content-Type"), "text/html") || !strings.Contains(string(panelResp.Body), "CPA Quota Hub") {
+		t.Fatalf("unexpected static panel response: headers=%v", panelResp.Headers)
+	}
+	if host.listCalls.Load() != 0 || host.httpCalls.Load() != 0 {
+		t.Fatalf("static panel must not invoke host callbacks (list=%d, http=%d)", host.listCalls.Load(), host.httpCalls.Load())
 	}
 
-	// Configure a read-only token.
-	token := "cpa-ro-token-987654321"
-	cfg, err := parsePluginConfigYAML("read-only-tokens:\n  - " + token + "\n")
+	// Non-GET on static panel returns 405.
+	if resp := rt.handleManagement(managementRequest{
+		Method: http.MethodPost,
+		Path:   fullResourcePrefix + resPanelPath,
+	}); resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /panel, got %d", resp.StatusCode)
+	}
+
+	// Dynamic JSON routes must NOT exist under /v0/resource/plugins/...
+	for _, forbidden := range []string{"/api/v1/quotas", "/api/v1/summary", "/api/v1/status", "/quotas"} {
+		resp := rt.handleManagement(managementRequest{
+			Method: http.MethodGet,
+			Path:   fullResourcePrefix + forbidden,
+		})
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 for resource route %s, got %d", forbidden, resp.StatusCode)
+		}
+	}
+
+	// Management API works without X-Quota-Token when api-tokens is unconfigured.
+	resp := rt.handleManagement(managementRequest{
+		Method:  http.MethodGet,
+		Path:    fullMgmtPrefix + mgmtStatusRoute,
+		Headers: http.Header{"Authorization": {"Bearer mgmt-key"}},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for management /status, got %d: %s", resp.StatusCode, string(resp.Body))
+	}
+	var st statusResponse
+	if err := json.Unmarshal(resp.Body, &st); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if st.AuthMode != "management_key" || st.SecondaryTokenGuard {
+		t.Fatalf("unexpected default status auth fields: %+v", st)
+	}
+
+	// Configure optional secondary api-tokens guard.
+	token := "cpa-secondary-token-987654321"
+	cfg, err := parsePluginConfigYAML("api-tokens:\n  - " + token + "\n")
 	if err != nil {
 		t.Fatalf("parse config: %v", err)
 	}
 	rt.applyConfig(cfg)
 
-	// Query token must be rejected (400) to avoid access-log leakage.
-	resp = rt.handleManagement(managementRequest{
+	// Missing X-Quota-Token -> 401.
+	if r := rt.handleManagement(managementRequest{
+		Method:  http.MethodGet,
+		Path:    fullMgmtPrefix + mgmtStatusRoute,
+		Headers: http.Header{"Authorization": {"Bearer mgmt-key"}},
+	}); r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when X-Quota-Token missing, got %d", r.StatusCode)
+	}
+
+	// Wrong X-Quota-Token -> 401.
+	if r := rt.handleManagement(managementRequest{
 		Method: http.MethodGet,
-		Path:   fullResourcePrefix + resQuotasPath,
-		Query:  url.Values{"token": {token}},
-	})
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 for query token, got %d", resp.StatusCode)
+		Path:   fullMgmtPrefix + mgmtStatusRoute,
+		Headers: http.Header{
+			"Authorization": {"Bearer mgmt-key"},
+			"X-Quota-Token": {"wrong-secondary-token"},
+		},
+	}); r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when X-Quota-Token invalid, got %d", r.StatusCode)
 	}
 
-	// Missing token -> 401.
-	resp = rt.handleManagement(managementRequest{
+	// Valid X-Quota-Token -> 200 with management_key+quota_token mode.
+	okResp := rt.handleManagement(managementRequest{
 		Method: http.MethodGet,
-		Path:   fullResourcePrefix + resQuotasPath,
+		Path:   fullMgmtPrefix + mgmtStatusRoute,
+		Headers: http.Header{
+			"Authorization": {"Bearer mgmt-key"},
+			"X-Quota-Token": {token},
+		},
 	})
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for missing token, got %d", resp.StatusCode)
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for valid X-Quota-Token, got %d: %s", okResp.StatusCode, string(okResp.Body))
 	}
-
-	// Wrong token -> 401.
-	resp = rt.handleManagement(managementRequest{
-		Method:  http.MethodGet,
-		Path:    fullResourcePrefix + resQuotasPath,
-		Headers: http.Header{"Authorization": {"Bearer wrong-token-123456"}},
-	})
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for invalid token, got %d", resp.StatusCode)
-	}
-
-	// Valid Bearer token -> 200.
-	resp = rt.handleManagement(managementRequest{
-		Method:  http.MethodGet,
-		Path:    fullResourcePrefix + resSummaryPath,
-		Headers: http.Header{"Authorization": {"Bearer " + token}},
-	})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for valid Bearer token, got %d: %s", resp.StatusCode, string(resp.Body))
-	}
-
-	// Valid X-Quota-Token header -> 200.
-	resp = rt.handleManagement(managementRequest{
-		Method:  http.MethodGet,
-		Path:    fullResourcePrefix + resStatusPath,
-		Headers: http.Header{"X-Quota-Token": {token}},
-	})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for valid X-Quota-Token, got %d", resp.StatusCode)
-	}
-
-	// Read-only forced refresh disabled by default -> 403.
-	resp = rt.handleManagement(managementRequest{
-		Method:  http.MethodGet,
-		Path:    fullResourcePrefix + resQuotasPath,
-		Headers: http.Header{"Authorization": {"Bearer " + token}},
-		Query:   url.Values{"refresh": {"true"}},
-	})
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for read-only refresh when disabled, got %d", resp.StatusCode)
+	var st2 statusResponse
+	_ = json.Unmarshal(okResp.Body, &st2)
+	if st2.AuthMode != "management_key+quota_token" || !st2.SecondaryTokenGuard || st2.SecondaryTokenCount != 1 {
+		t.Fatalf("unexpected guarded status response: %+v", st2)
 	}
 }
 
-func TestMultiChannelAggregationAndSanitization(t *testing.T) {
+func TestMultiChannelAggregationSanitizationAndCacheHeaders(t *testing.T) {
 	secretAccessToken := "eyJhbGciOiJSUzI1NiJ9.secret-codex-token-NEVER-LEAK"
 	secretOpenCodeKey := "oc_sk_secret_opencode_key_NEVER_LEAK"
 	secretEmail := "private-owner@example.com"
@@ -216,9 +270,9 @@ func TestMultiChannelAggregationAndSanitization(t *testing.T) {
 			{AuthIndex: "idx-noise", Provider: "unknown", Name: "plugin-state-xyz.json", Status: "active"},
 		},
 		authJSON: map[string]json.RawMessage{
-			"idx-codex-1": json.RawMessage(`{"access_token":"` + secretAccessToken + `","account_id":"acct-123","plan_type":"prolite"}`),
-			"idx-ag-1":    json.RawMessage(`{"access_token":"ag-secret-token","project_id":"proj-123","paid_tier":"ultra"}`),
-			"idx-oc-1":    json.RawMessage(`{"api_key":"` + secretOpenCodeKey + `","type":"opencode-go"}`),
+			"idx-codex-1":  json.RawMessage(`{"access_token":"` + secretAccessToken + `","account_id":"acct-123","plan_type":"prolite"}`),
+			"idx-ag-1":     json.RawMessage(`{"access_token":"ag-secret-token","project_id":"proj-123","paid_tier":"ultra"}`),
+			"idx-oc-1":     json.RawMessage(`{"api_key":"` + secretOpenCodeKey + `","type":"opencode-go"}`),
 			"idx-claude-1": json.RawMessage(`{"access_token":"claude-secret-token"}`),
 		},
 		httpFn: func(req hostHTTPRequest) (hostHTTPResponse, error) {
@@ -304,7 +358,10 @@ func TestMultiChannelAggregationAndSanitization(t *testing.T) {
 		},
 	}
 
+	clock := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	rt := newPluginRuntime(host, bridge)
+	rt.nowFn = func() time.Time { return clock }
+
 	cfg, err := parsePluginConfigYAML("instance-id: node-a\ncache-ttl: 5m\n")
 	if err != nil {
 		t.Fatalf("parse config: %v", err)
@@ -318,6 +375,14 @@ func TestMultiChannelAggregationAndSanitization(t *testing.T) {
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", resp.StatusCode, string(resp.Body))
+	}
+	if resp.Headers.Get("X-Quota-Cache") != "MISS" || resp.Headers.Get("X-Quota-Cache-Age") != "0" || resp.Headers.Get("X-Quota-Cache-TTL") != "300" {
+		t.Fatalf("unexpected MISS cache headers: %v", resp.Headers)
+	}
+
+	// Disabled credentials must NEVER be fetched via getAuth or queried upstream.
+	if host.getCalls["idx-codex-dis"] != 0 {
+		t.Fatalf("disabled credential must not be read via getAuth, got %d calls", host.getCalls["idx-codex-dis"])
 	}
 
 	// Strict sanitization check: NO secret tokens, NO API keys, NO private email!
@@ -345,6 +410,9 @@ func TestMultiChannelAggregationAndSanitization(t *testing.T) {
 	if parsed.Summary.AvailableAccounts != 5 {
 		t.Fatalf("expected 5 available accounts, got %d", parsed.Summary.AvailableAccounts)
 	}
+	if parsed.Cache.Hit || parsed.Cache.AgeSeconds != 0 || parsed.Cache.RemainingSeconds != 300 {
+		t.Fatalf("unexpected initial cache metadata: %+v", parsed.Cache)
+	}
 
 	// Verify OpenCode Go windows
 	ocSummary := parsed.Summary.ByChannel["opencode-go"]
@@ -367,7 +435,8 @@ func TestMultiChannelAggregationAndSanitization(t *testing.T) {
 		t.Fatalf("unexpected kiro summary: %+v", kiroSummary)
 	}
 
-	// Second call should hit cache without extra upstream HTTP calls.
+	// Advance clock by 42s -> second call hits cache without extra upstream HTTP calls.
+	clock = clock.Add(42 * time.Second)
 	callsBefore := host.httpCalls.Load()
 	resp2 := rt.handleManagement(managementRequest{
 		Method:  http.MethodGet,
@@ -380,13 +449,16 @@ func TestMultiChannelAggregationAndSanitization(t *testing.T) {
 	if host.httpCalls.Load() != callsBefore {
 		t.Fatalf("expected cached response to avoid upstream calls")
 	}
+	if resp2.Headers.Get("X-Quota-Cache") != "HIT" || resp2.Headers.Get("X-Quota-Cache-Age") != "42" || resp2.Headers.Get("X-Quota-Cache-TTL") != "300" {
+		t.Fatalf("unexpected HIT cache headers: %v", resp2.Headers)
+	}
 	var cached quotaSnapshotResponse
 	_ = json.Unmarshal(resp2.Body, &cached)
-	if !cached.Cache.Hit || len(cached.Accounts) != 0 {
-		t.Fatalf("expected cache hit and omitted accounts on /summary, got hit=%v accounts=%d", cached.Cache.Hit, len(cached.Accounts))
+	if !cached.Cache.Hit || cached.Cache.AgeSeconds != 42 || cached.Cache.RemainingSeconds != 258 || len(cached.Accounts) != 0 {
+		t.Fatalf("unexpected cached summary metadata: %+v accounts=%d", cached.Cache, len(cached.Accounts))
 	}
 
-	// Channel filter query (?channel=opencode-go)
+	// Channel filter query (?channel=opencode-go) still uses cache.
 	resp3 := rt.handleManagement(managementRequest{
 		Method:  http.MethodGet,
 		Path:    fullMgmtPrefix + mgmtQuotasRoute,
@@ -395,8 +467,22 @@ func TestMultiChannelAggregationAndSanitization(t *testing.T) {
 	})
 	var filtered quotaSnapshotResponse
 	_ = json.Unmarshal(resp3.Body, &filtered)
-	if len(filtered.Accounts) != 1 || filtered.Accounts[0].Channel != "opencode-go" {
-		t.Fatalf("expected only opencode-go account after filter, got %+v", filtered.Accounts)
+	if len(filtered.Accounts) != 1 || filtered.Accounts[0].Channel != "opencode-go" || !filtered.Cache.Hit {
+		t.Fatalf("expected cached opencode-go account after filter, got %+v", filtered.Accounts)
+	}
+
+	// Advance clock past TTL (301s total) -> cache expires and triggers upstream refresh.
+	clock = clock.Add(260 * time.Second)
+	resp4 := rt.handleManagement(managementRequest{
+		Method:  http.MethodGet,
+		Path:    fullMgmtPrefix + mgmtSummaryRoute,
+		Headers: http.Header{"Authorization": {"Bearer mgmt-secret-key"}},
+	})
+	if resp4.StatusCode != http.StatusOK || resp4.Headers.Get("X-Quota-Cache") != "MISS" {
+		t.Fatalf("expected cache MISS after TTL expiry, got status=%d header=%s", resp4.StatusCode, resp4.Headers.Get("X-Quota-Cache"))
+	}
+	if host.httpCalls.Load() <= callsBefore {
+		t.Fatalf("expected upstream HTTP calls to increase after cache expiry")
 	}
 }
 
