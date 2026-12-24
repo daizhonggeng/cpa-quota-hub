@@ -35,15 +35,9 @@ jobs:
             ext: so
             runner: ubuntu-24.04-arm
           - goos: darwin
-            goarch: arm64
+            goarch: all
             ext: dylib
             runner: macos-15
-          - goos: darwin
-            goarch: amd64
-            ext: dylib
-            runner: macos-15
-            cgo_cflags: "-arch x86_64"
-            cgo_ldflags: "-arch x86_64"
           - goos: windows
             goarch: amd64
             ext: dll
@@ -67,20 +61,33 @@ jobs:
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Build shared library (Unix)
-        if: matrix.goos != 'windows'
+      - name: Build shared library (Linux)
+        if: matrix.goos == 'linux'
         shell: bash
         env:
           CGO_ENABLED: "1"
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-          CGO_CFLAGS: ${{ matrix.cgo_cflags }}
-          CGO_LDFLAGS: ${{ matrix.cgo_ldflags }}
         run: |
           mkdir -p dist/out
           go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o "dist/out/cpa-quota-hub.${{ matrix.ext }}" .
           rm -f dist/out/cpa-quota-hub.h
           (cd dist/out && zip -q "../cpa-quota-hub_${{ steps.meta.outputs.version }}_${{ matrix.goos }}_${{ matrix.goarch }}.zip" "cpa-quota-hub.${{ matrix.ext }}")
+
+      - name: Build shared libraries (macOS arm64 + amd64)
+        if: matrix.goos == 'darwin'
+        shell: bash
+        run: |
+          mkdir -p dist/arm64 dist/amd64
+          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 \
+            go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o "dist/arm64/cpa-quota-hub.dylib" .
+          rm -f dist/arm64/cpa-quota-hub.h
+          (cd dist/arm64 && zip -q "../cpa-quota-hub_${{ steps.meta.outputs.version }}_darwin_arm64.zip" "cpa-quota-hub.dylib")
+
+          CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 CGO_CFLAGS="-arch x86_64" CGO_LDFLAGS="-arch x86_64" \
+            go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o "dist/amd64/cpa-quota-hub.dylib" .
+          rm -f dist/amd64/cpa-quota-hub.h
+          (cd dist/amd64 && zip -q "../cpa-quota-hub_${{ steps.meta.outputs.version }}_darwin_amd64.zip" "cpa-quota-hub.dylib")
 
       - name: Build shared library (Windows)
         if: matrix.goos == 'windows'
