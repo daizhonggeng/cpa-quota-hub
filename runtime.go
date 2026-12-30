@@ -16,6 +16,7 @@ type cachedSnapshot struct {
 	fetchedAt      time.Time
 	expiresAt      time.Time
 	accounts       []accountQuotaOut
+	requests       *requestStatsCache
 	skippedRecords int
 	disabledCount  int
 }
@@ -178,6 +179,12 @@ func (r *pluginRuntime) dispatchManagementAPI(req managementRequest, subPath str
 		Summary: summary,
 	}
 	if subPath == "/quotas" {
+		if parseBoolQuery(req.Query, "include_requests") && len(filtered) > 0 {
+			stats := snap.requests.read(r.host, now)
+			for i, account := range filtered {
+				filtered[i].RequestStats = stats[requestStatsKey{account.Channel, account.AuthIndex}]
+			}
+		}
 		payload.Accounts = filtered
 	}
 	resp := jsonResponse(http.StatusOK, payload)
@@ -297,6 +304,7 @@ func (r *pluginRuntime) executeScan(ctx context.Context, cfg pluginConfig, mgmtK
 	if err != nil {
 		return cachedSnapshot{}, err
 	}
+	listedAt := r.nowFn()
 
 	var dynamicProviders map[string]string
 	if cfg.EnableDynamicBridge && r.bridge != nil && mgmtKey != "" && cfg.ManagementBaseURL != "" {
@@ -373,9 +381,13 @@ func (r *pluginRuntime) executeScan(ctx context.Context, cfg pluginConfig, mgmtK
 
 	fetchedAt := r.nowFn()
 	return cachedSnapshot{
-		fetchedAt:      fetchedAt,
-		expiresAt:      fetchedAt.Add(cfg.CacheTTL),
-		accounts:       results,
+		fetchedAt: fetchedAt,
+		expiresAt: fetchedAt.Add(cfg.CacheTTL),
+		accounts:  results,
+		requests: &requestStatsCache{
+			nextRead: listedAt.Add(requestStatsTTL),
+			samples:  sampleRequests(entries, listedAt),
+		},
 		skippedRecords: skipped,
 		disabledCount:  disabledTotal,
 	}, nil

@@ -90,11 +90,42 @@ plugins:
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/v0/management/plugins/cpa-quota-hub/v1/quotas` | 完整脱敏额度（`summary` + `accounts`），支持 `?channel=codex,opencode-go`、`?include_models=false`、`?include_disabled=true`、`?refresh=true` |
+| `GET` | `/v0/management/plugins/cpa-quota-hub/v1/quotas` | 完整脱敏额度（`summary` + `accounts`），支持 `?channel=codex,opencode-go`、`?include_models=false`、`?include_disabled=true`、`?include_requests=true`、`?refresh=true` |
 | `GET` | `/v0/management/plugins/cpa-quota-hub/v1/summary` | 轻量按渠道汇总视图（仅返回 `summary.by_channel`，适合高频轮询聚合） |
 | `GET` | `/v0/management/plugins/cpa-quota-hub/v1/status` | 插件运行状态、缓存命中/剩余时间与支持的渠道清单 |
 | `POST` | `/v0/management/plugins/cpa-quota-hub/v1/refresh` | 强制刷新缓存并返回最新全量额度（受 `refresh-cooldown` 保护） |
 | `GET` | `/v0/resource/plugins/cpa-quota-hub/panel` | 静态可视化面板页面（纯 HTML，前端直连上述管理接口） |
+
+### 按账号查看请求统计
+
+给 `GET /quotas` 或 `POST /refresh` 添加 `include_requests=true`，即可在同一次响应中获取额度和请求统计。默认省略统计字段。沿用原有管理鉴权、渠道和禁用账号筛选。只读代理需转发查询参数。
+
+```bash
+curl -H "Authorization: Bearer <CPA_MANAGEMENT_KEY>" \
+  "https://your-cpa-host/v0/management/plugins/cpa-quota-hub/v1/quotas?include_requests=true"
+```
+
+`accounts[]` 中的账号示例（节选）：
+
+```json
+{
+  "auth_index": "example-index",
+  "channel": "codex",
+  "request_stats": {
+    "fetched_at": "2026-12-24T01:43:00Z",
+    "success": 126,
+    "failed": 3,
+    "recent_requests": [
+      { "time": "01:30-01:40", "success": 0, "failed": 0 },
+      { "time": "01:40-01:50", "success": 12, "failed": 1 }
+    ]
+  }
+}
+```
+
+- `success` 和 `failed` 为 CPA 宿主报告的账号级计数。`recent_requests` 按宿主顺序保留各时段的成功和失败次数，`time` 使用宿主本地时间标签。计算区间成功率时，用区间成功总数除以请求总数，零请求时段显示为空闲。
+- 额度扫描复用 `host.auth.list` 的结果。额度缓存命中时，统计样本满 30 秒后由下一次带参数的请求重新读取宿主列表。统计更新只读取本机数据，额度过期或强制刷新仍按原有策略查询上游。
+- `request_stats.fetched_at` 是统计采样时间。顶层 `fetched_at`、`cache` 和 `X-Quota-Cache` 描述额度快照。宿主仅提供计数时省略 `recent_requests`。缺少统计、账号已移除或宿主列表刷新失败时，省略相应的 `request_stats`，调用方应显示为暂无数据。
 
 ### 调用示例
 
