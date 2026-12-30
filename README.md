@@ -123,7 +123,8 @@ curl -H "Authorization: Bearer <CPA_MANAGEMENT_KEY>" \
 }
 ```
 
-- `success` 和 `failed` 为 CPA 宿主报告的账号级计数。`recent_requests` 按宿主顺序保留各时段的成功和失败次数，`time` 使用宿主本地时间标签。计算区间成功率时，用区间成功总数除以请求总数，零请求时段显示为空闲。
+- `success` 和 `failed` 为 CPA 宿主报告的账号级计数。成功率按 `success / (success + failed) × 100%` 计算，两项均为零时显示为空闲。
+- `recent_requests` 按宿主顺序保留各时段的成功和失败次数，`time` 使用宿主本地时间标签。计算区间成功率时，先分别汇总区间内的成功和失败次数，再按上式计算。
 - 额度扫描复用 `host.auth.list` 的结果。额度缓存命中时，统计样本满 30 秒后由下一次带参数的请求重新读取宿主列表。统计更新只读取本机数据，额度过期或强制刷新仍按原有策略查询上游。
 - `request_stats.fetched_at` 是统计采样时间。顶层 `fetched_at`、`cache` 和 `X-Quota-Cache` 描述额度快照。宿主仅提供计数时省略 `recent_requests`。缺少统计、账号已移除或宿主列表刷新失败时，省略相应的 `request_stats`，调用方应显示为暂无数据。
 
@@ -147,7 +148,7 @@ X-Quota-Cache-TTL: 300
 ```json
 {
   "schema_version": "1.0",
-  "plugin": { "id": "cpa-quota-hub", "name": "CPA Quota Hub", "version": "0.2.0" },
+  "plugin": { "id": "cpa-quota-hub", "name": "CPA Quota Hub", "version": "0.3.0" },
   "instance": { "id": "oracle-osaka-arm", "label": "Oracle Osaka ARM" },
   "auth_mode": "management_key",
   "fetched_at": "2026-12-24T01:40:00Z",

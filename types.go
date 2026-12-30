@@ -10,7 +10,7 @@ import (
 const (
 	pluginID          = "cpa-quota-hub"
 	pluginDisplayName = "CPA Quota Hub"
-	pluginVersion     = "0.2.0"
+	pluginVersion     = "0.3.0"
 	apiSchemaVersion  = "1.0"
 
 	abiVersion    uint32 = 1
