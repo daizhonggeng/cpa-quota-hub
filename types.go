@@ -149,8 +149,8 @@ type hostAuthFileEntry struct {
 	BaseURL        string    `json:"base_url,omitempty"`
 	NextRetryAfter time.Time `json:"next_retry_after,omitempty"`
 
-	Success        int64           `json:"success,omitempty"`
-	Failed         int64           `json:"failed,omitempty"`
+	Success        *int64          `json:"success,omitempty"`
+	Failed         *int64          `json:"failed,omitempty"`
 	RecentRequests []recentRequest `json:"recent_requests,omitempty"`
 }
 

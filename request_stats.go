@@ -40,17 +40,22 @@ func sampleRequests(entries []hostAuthFileEntry, now time.Time) map[requestStats
 		if isNoiseCredential(entry) {
 			continue
 		}
-		// Older hosts may omit all telemetry. Do not turn missing data into idle accounts.
-		if entry.Success == 0 && entry.Failed == 0 && len(entry.RecentRequests) == 0 {
+		// Older hosts may omit telemetry. Explicit zero counters indicate an idle account.
+		if entry.Success == nil && entry.Failed == nil && len(entry.RecentRequests) == 0 {
 			continue
 		}
-		key := requestStatsKey{normalizedChannel(entry), entry.AuthIndex}
-		samples[key] = &accountRequestStats{
+		stats := &accountRequestStats{
 			FetchedAt:      now,
-			Success:        entry.Success,
-			Failed:         entry.Failed,
 			RecentRequests: entry.RecentRequests,
 		}
+		if entry.Success != nil {
+			stats.Success = *entry.Success
+		}
+		if entry.Failed != nil {
+			stats.Failed = *entry.Failed
+		}
+		key := requestStatsKey{normalizedChannel(entry), entry.AuthIndex}
+		samples[key] = stats
 	}
 	return samples
 }

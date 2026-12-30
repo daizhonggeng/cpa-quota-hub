@@ -11,6 +11,10 @@ import (
 	"time"
 )
 
+func countPtr(n int64) *int64 {
+	return &n
+}
+
 func statsRequest() managementRequest {
 	return managementRequest{
 		Method: http.MethodGet,
@@ -88,9 +92,23 @@ func TestRequestStatsHostPayloadAndFilters(t *testing.T) {
 	}
 }
 
+func TestRequestStatsPreserveZeroCounters(t *testing.T) {
+	const input = `{"files":[{"auth_index":"idle","provider":"custom","success":0,"failed":0}]}`
+	var auth hostAuthListResponse
+	if err := json.Unmarshal([]byte(input), &auth); err != nil {
+		t.Fatal(err)
+	}
+	rt := newPluginRuntime(&fakeHostClient{entries: auth.Files}, nil)
+	resp := rt.handleManagement(statsRequest())
+	stats := readStats(t, resp).Accounts[0].Stats
+	if stats == nil || stats.Success != 0 || stats.Failed != 0 || stats.Recent != nil {
+		t.Fatalf("expected explicit zero counters without history: %s", resp.Body)
+	}
+}
+
 func TestRequestStatsRefreshWithoutQuotaScan(t *testing.T) {
 	host := &fakeHostClient{
-		entries:  []hostAuthFileEntry{{AuthIndex: "one", Provider: "opencode-go", Success: 12}},
+		entries:  []hostAuthFileEntry{{AuthIndex: "one", Provider: "opencode-go", Success: countPtr(12)}},
 		authJSON: map[string]json.RawMessage{"one": json.RawMessage(`{"api_key":"fixture"}`)},
 		httpFn: func(hostHTTPRequest) (hostHTTPResponse, error) {
 			return hostHTTPResponse{StatusCode: 200, Body: []byte(`{"usage":{"rolling":{"percent":10}}}`)}, nil
@@ -101,7 +119,7 @@ func TestRequestStatsRefreshWithoutQuotaScan(t *testing.T) {
 	rt.nowFn = func() time.Time { return now }
 	req := statsRequest()
 	initial := readStats(t, rt.handleManagement(req))
-	host.entries[0].Success = 15
+	host.entries[0].Success = countPtr(15)
 	now = now.Add(29 * time.Second)
 	cached := readStats(t, rt.handleManagement(req))
 	if stats := cached.Accounts[0].Stats; stats == nil || stats.Success != 12 || host.listCalls.Load() != 1 {
@@ -147,7 +165,7 @@ func TestRequestStatsRequireSecondaryToken(t *testing.T) {
 }
 
 func TestRequestStatsOptInAndMissingData(t *testing.T) {
-	host := &fakeHostClient{entries: []hostAuthFileEntry{{AuthIndex: "one", Provider: "custom", Success: 10}}}
+	host := &fakeHostClient{entries: []hostAuthFileEntry{{AuthIndex: "one", Provider: "custom", Success: countPtr(10)}}}
 	rt := newPluginRuntime(host, nil)
 	now := time.Now().UTC()
 	rt.nowFn = func() time.Time { return now }
@@ -162,7 +180,7 @@ func TestRequestStatsOptInAndMissingData(t *testing.T) {
 	if resp := rt.handleManagement(req); strings.Contains(string(resp.Body), "request_stats") || host.listCalls.Load() != 1 {
 		t.Fatal("summary read request stats")
 	}
-	host.entries = []hostAuthFileEntry{{AuthIndex: "other", Provider: "custom", Success: 20}}
+	host.entries = []hostAuthFileEntry{{AuthIndex: "other", Provider: "custom", Success: countPtr(20)}}
 	if readStats(t, rt.handleManagement(statsRequest())).Accounts[0].Stats != nil {
 		t.Fatal("counter assigned to a removed credential")
 	}
@@ -183,7 +201,7 @@ func (f failingStatsHost) listAuth(ctx context.Context) ([]hostAuthFileEntry, er
 }
 
 func TestRequestStatsFailurePreservesQuota(t *testing.T) {
-	host := failingStatsHost{&fakeHostClient{entries: []hostAuthFileEntry{{AuthIndex: "one", Provider: "custom", Failed: 1}}}}
+	host := failingStatsHost{&fakeHostClient{entries: []hostAuthFileEntry{{AuthIndex: "one", Provider: "custom", Failed: countPtr(1)}}}}
 	rt := newPluginRuntime(host, nil)
 	now := time.Now().UTC()
 	rt.nowFn = func() time.Time { return now }
