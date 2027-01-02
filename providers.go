@@ -33,6 +33,7 @@ var builtInChannelList = []string{
 	"claude",
 	"gemini-cli",
 	"kimi",
+	"xai",
 }
 
 type dynamicBridgeClient interface {
@@ -181,6 +182,8 @@ func normalizedChannel(entry hostAuthFileEntry) string {
 		return "opencode-go"
 	case "kimi-ai", "kimi_ai", "kimi.ai":
 		return "kimi-ai"
+	case "x-ai", "grok":
+		return "xai"
 	default:
 		return raw
 	}
@@ -261,6 +264,7 @@ func fetchAccountQuota(ctx context.Context, sc scanContext, entry hostAuthFileEn
 		"gemini-cli":  fetchGeminiCLIQuota,
 		"kimi":        fetchKimiQuota,
 		"kimi-ai":     fetchKimiQuota,
+		"xai":         fetchXAIQuota,
 	}
 
 	if fetcher, ok := fetchers[channel]; ok {

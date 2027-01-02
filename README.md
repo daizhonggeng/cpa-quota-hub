@@ -16,6 +16,7 @@
     - **Claude OAuth** (`api.anthropic.com/api/oauth/usage`：`five_hour` / `seven_day` / extra_usage)
     - **Gemini CLI** (`retrieveUserQuota`：模型桶配额)
     - **Kimi / Kimi AI** (`coding/v1/usages`)
+    - **xAI / Grok**（Grok Build OAuth 的周额度与重置时间，另附 `api.x.ai` 的 API 请求速率窗口）
   - **动态兼容任意 CPA `QuotaProvider` 插件**：自动通过本机 `/v0/management/quota/providers` 与 `/v0/management/quota/fetch` 发现并汇总其他支持标准配额的第三方插件（如 Kiro、MiniMax、Fireworks 等），无需修改插件代码。
 - **可配置缓存与高频聚合保护**
   - 通过 `cache-ttl`（支持 `"5m"`、`"15m"`、纯秒数 `300` 或 `"0s"` 关闭）或 `cache-ttl-seconds` 灵活控制缓存有效期；在 TTL 内重复查询直接返回内存快照，**不重复请求上游接口**。
@@ -148,7 +149,7 @@ X-Quota-Cache-TTL: 300
 ```json
 {
   "schema_version": "1.0",
-  "plugin": { "id": "cpa-quota-hub", "name": "CPA Quota Hub", "version": "0.3.0" },
+  "plugin": { "id": "cpa-quota-hub", "name": "CPA Quota Hub", "version": "0.4.0" },
   "instance": { "id": "oracle-osaka-arm", "label": "Oracle Osaka ARM" },
   "auth_mode": "management_key",
   "fetched_at": "2026-12-24T01:40:00Z",
